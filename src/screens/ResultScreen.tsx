@@ -22,6 +22,13 @@ import {
   TouchableOpacity,
   View,
 } from 'react-native';
+import Reanimated, {
+  useSharedValue,
+  useAnimatedStyle,
+  withSpring,
+  withDelay,
+  withTiming,
+} from 'react-native-reanimated';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import {
   useNavigation,
@@ -35,6 +42,86 @@ import type { RootStackParamList } from '../../App';
 
 type ResultRouteProp = RouteProp<RootStackParamList, 'Result'>;
 type ResultNavProp = NavigationProp<RootStackParamList, 'Result'>;
+
+// ---------------------------------------------------------------------------
+// Win burst constants
+// ---------------------------------------------------------------------------
+
+const BURST_COUNT = 6;
+const BURST_ANGLES = [0, 60, 120, 180, 240, 300]; // degrees
+const BURST_RADIUS = 150;
+const BURST_EMOJIS = ['❤️', '⭐', '✨', '🌸', '🌙', '⭐'];
+
+function degToRad(deg: number): number {
+  return (deg * Math.PI) / 180;
+}
+
+// ---------------------------------------------------------------------------
+// WinBurst – 6-particle radial burst rendered only for winner
+// ---------------------------------------------------------------------------
+
+function WinBurst() {
+  // One pair of shared values per particle
+  const xs = [
+    useSharedValue(0),
+    useSharedValue(0),
+    useSharedValue(0),
+    useSharedValue(0),
+    useSharedValue(0),
+    useSharedValue(0),
+  ];
+  const ys = [
+    useSharedValue(0),
+    useSharedValue(0),
+    useSharedValue(0),
+    useSharedValue(0),
+    useSharedValue(0),
+    useSharedValue(0),
+  ];
+  const opacities = [
+    useSharedValue(1),
+    useSharedValue(1),
+    useSharedValue(1),
+    useSharedValue(1),
+    useSharedValue(1),
+    useSharedValue(1),
+  ];
+
+  useEffect(() => {
+    for (let i = 0; i < BURST_COUNT; i++) {
+      const rad = degToRad(BURST_ANGLES[i]);
+      const targetX = Math.cos(rad) * BURST_RADIUS;
+      const targetY = Math.sin(rad) * BURST_RADIUS;
+      const delay = i * 80;
+
+      xs[i].value = withDelay(delay, withSpring(targetX, { damping: 10 }));
+      ys[i].value = withDelay(delay, withSpring(targetY, { damping: 10 }));
+      opacities[i].value = withDelay(delay + 400, withTiming(0, { duration: 300 }));
+    }
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  return (
+    <View style={styles.burstContainer} pointerEvents="none">
+      {BURST_EMOJIS.map((emoji, i) => {
+        // eslint-disable-next-line react-hooks/rules-of-hooks
+        const particleStyle = useAnimatedStyle(() => ({
+          transform: [
+            { translateX: xs[i].value },
+            { translateY: ys[i].value },
+          ],
+          opacity: opacities[i].value,
+        }));
+
+        return (
+          <Reanimated.View key={i} style={[styles.particle, particleStyle]}>
+            <Text style={styles.particleEmoji}>{emoji}</Text>
+          </Reanimated.View>
+        );
+      })}
+    </View>
+  );
+}
 
 // ---------------------------------------------------------------------------
 // PulsingText – used for joiner's "Waiting for new match…"
@@ -120,6 +207,9 @@ export function ResultScreen() {
     <SafeAreaView style={styles.screen}>
       <View style={styles.content}>
 
+        {/* Win burst — rendered behind text content, winner only */}
+        {iWon && <WinBurst />}
+
         {/* Result emoji */}
         <Text style={styles.resultEmoji}>{iWon ? '🎉' : '😢'}</Text>
 
@@ -193,6 +283,21 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     paddingHorizontal: 32,
     gap: 20,
+  },
+
+  // Burst container: absolutely centered so particles radiate from center
+  burstContainer: {
+    position: 'absolute',
+    top: '50%',
+    left: '50%',
+  },
+
+  particle: {
+    position: 'absolute',
+  },
+
+  particleEmoji: {
+    fontSize: 28,
   },
 
   resultEmoji: {

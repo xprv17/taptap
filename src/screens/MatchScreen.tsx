@@ -21,6 +21,13 @@ import {
   TouchableOpacity,
   View,
 } from 'react-native';
+import Reanimated, {
+  useSharedValue,
+  useAnimatedStyle,
+  withSpring,
+  withSequence,
+  withTiming,
+} from 'react-native-reanimated';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import {
   useNavigation,
@@ -145,6 +152,26 @@ export function MatchScreen() {
 
   const { connectionState } = useBluetooth();
 
+  // Reanimated shared values for shape spring reveal + tap pulse
+  const shapeScale = useSharedValue(0);
+  const shapeOpacity = useSharedValue(0);
+
+  const shapeStyle = useAnimatedStyle(() => ({
+    transform: [{ scale: shapeScale.value }],
+    opacity: shapeOpacity.value,
+  }));
+
+  // Spring reveal when phase transitions to 'active'
+  useEffect(() => {
+    if (phase === 'active') {
+      shapeScale.value = 0;
+      shapeOpacity.value = 0;
+      shapeScale.value = withSpring(1, { damping: 12, stiffness: 180 });
+      shapeOpacity.value = withTiming(1, { duration: 200 });
+    }
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [phase]);
+
   // Navigate home on disconnect.
   useEffect(() => {
     if (connectionState === 'error') {
@@ -158,6 +185,15 @@ export function MatchScreen() {
       navigation.navigate('Result', { winner: matchWinner, role });
     }
   }, [phase, matchWinner, role, navigation]);
+
+  // Tap handler: pulse animation then delegate to game logic
+  const onTap = () => {
+    shapeScale.value = withSequence(
+      withSpring(1.3, { damping: 8 }),
+      withSpring(1, { damping: 12 }),
+    );
+    handleTap();
+  };
 
   // Derive tap zone background color from current shape.
   const tapZoneBg =
@@ -201,10 +237,12 @@ export function MatchScreen() {
         return (
           <Pressable
             style={[styles.tapZone, { backgroundColor: tapZoneBg }]}
-            onPress={handleTap}>
-            <Text style={styles.shapeEmoji}>
-              {currentShape ?? ''}
-            </Text>
+            onPress={onTap}>
+            <Reanimated.View style={shapeStyle}>
+              <Text style={styles.shapeEmoji}>
+                {currentShape ?? ''}
+              </Text>
+            </Reanimated.View>
           </Pressable>
         );
 
