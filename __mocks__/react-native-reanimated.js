@@ -1,5 +1,4 @@
 'use strict';
-const React = require('react');
 const { View, Text, Image, Animated } = require('react-native');
 
 const Reanimated = {
@@ -17,9 +16,6 @@ const Reanimated = {
     set: () => 0,
     cond: () => 0,
     interpolate: () => 0,
-    View,
-    Text,
-    ScrollView: View,
     call: () => {},
   },
   useSharedValue: (init) => ({ value: init }),

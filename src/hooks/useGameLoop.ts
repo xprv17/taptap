@@ -344,7 +344,7 @@ export function useGameLoop(role: 'host' | 'joiner'): UseGameLoopReturn {
     // reading getState().  Because startRound() is synchronous up to the
     // setTimeout, the shape is set before we call getState().
     gameLoop.startRound();
-    const { currentShape, isRoundActive: _active } = gameLoop.getState();
+    const { currentShape } = gameLoop.getState();
 
     // Start the host-side 3→2→1 countdown using the shape just picked.
     if (currentShape !== null) {

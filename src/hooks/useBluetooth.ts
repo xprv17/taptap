@@ -108,6 +108,7 @@ export function useBluetooth(): UseBluetoothReturn {
   // ---------------------------------------------------------------------------
 
   const startAdvertising = useCallback((): void => {
+    // eslint-disable-next-line no-void
     void (async () => {
       const granted = await requestBluetoothPermissions();
       if (!granted) {
@@ -142,6 +143,7 @@ export function useBluetooth(): UseBluetoothReturn {
   // ---------------------------------------------------------------------------
 
   const startScanning = useCallback((): void => {
+    // eslint-disable-next-line no-void
     void (async () => {
       const granted = await requestBluetoothPermissions();
       if (!granted) {
@@ -176,6 +178,7 @@ export function useBluetooth(): UseBluetoothReturn {
     setConnectionState('connecting');
     setErrorMessage(null);
 
+    // eslint-disable-next-line no-void
     void bluetoothManager.connectToDevice(
       address,
       () => {
