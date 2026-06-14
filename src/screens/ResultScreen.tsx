@@ -39,6 +39,7 @@ import {
 import { colors } from '../theme/colors';
 import { bluetoothManager } from '../bluetooth/BluetoothManager';
 import { useAudio } from '../hooks/useAudio';
+import { useWinHistory } from '../hooks/useWinHistory';
 import type { RootStackParamList } from '../../App';
 
 type ResultRouteProp = RouteProp<RootStackParamList, 'Result'>;
@@ -167,6 +168,7 @@ export function ResultScreen() {
   const iWon = winner === role;
 
   const { playWin } = useAudio();
+  const { recordWin, recordLoss } = useWinHistory();
 
   // Play win jingle on winner's phone only — loser hears nothing.
   useEffect(() => {
@@ -204,8 +206,12 @@ export function ResultScreen() {
     navigation.navigate('Match', { role: 'host' });
   };
 
-  const handleDone = () => {
-    // TODO U7: recordWin() / recordLoss()
+  const handleDone = async () => {
+    if (iWon) {
+      await recordWin();
+    } else {
+      await recordLoss();
+    }
     bluetoothManager.disconnect();
     navigation.navigate('Home');
   };

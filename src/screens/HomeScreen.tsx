@@ -19,6 +19,7 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useNavigation, type NavigationProp } from '@react-navigation/native';
 import { colors } from '../theme/colors';
+import { useWinHistory } from '../hooks/useWinHistory';
 import type { RootStackParamList } from '../../App';
 
 type HomeNavProp = NavigationProp<RootStackParamList, 'Home'>;
@@ -27,9 +28,7 @@ export function HomeScreen() {
   const navigation = useNavigation<HomeNavProp>();
   const [selectedRole, setSelectedRole] = useState<'host' | 'joiner'>('host');
 
-  // TODO U7: replace with useWinHistory()
-  const wins = 0;
-  const losses = 0;
+  const { wins, losses } = useWinHistory();
 
   const handlePlay = () => {
     navigation.navigate('Connection', { role: selectedRole });
