@@ -38,6 +38,7 @@ import {
 } from '@react-navigation/native';
 import { colors } from '../theme/colors';
 import { bluetoothManager } from '../bluetooth/BluetoothManager';
+import { useAudio } from '../hooks/useAudio';
 import type { RootStackParamList } from '../../App';
 
 type ResultRouteProp = RouteProp<RootStackParamList, 'Result'>;
@@ -164,6 +165,16 @@ export function ResultScreen() {
   const { winner, role } = route.params;
 
   const iWon = winner === role;
+
+  const { playWin } = useAudio();
+
+  // Play win jingle on winner's phone only — loser hears nothing.
+  useEffect(() => {
+    if (iWon) {
+      playWin();
+    }
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   // -------------------------------------------------------------------------
   // Joiner: listen for NEW_MATCH from host

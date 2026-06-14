@@ -39,6 +39,7 @@ import { colors } from '../theme/colors';
 import { SHAPE_COLORS } from '../game/shapes';
 import { useGameLoop } from '../hooks/useGameLoop';
 import { useBluetooth } from '../hooks/useBluetooth';
+import { useAudio } from '../hooks/useAudio';
 import type { RootStackParamList } from '../../App';
 
 type MatchRouteProp = RouteProp<RootStackParamList, 'Match'>;
@@ -152,6 +153,8 @@ export function MatchScreen() {
 
   const { connectionState } = useBluetooth();
 
+  const { playTap } = useAudio();
+
   // Reanimated shared values for shape spring reveal + tap pulse
   const shapeScale = useSharedValue(0);
   const shapeOpacity = useSharedValue(0);
@@ -171,6 +174,14 @@ export function MatchScreen() {
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [phase]);
+
+  // Play tap sound + haptic on the scoring device only.
+  useEffect(() => {
+    if (phase === 'scored' && lastScorerWasMe === true) {
+      playTap();
+    }
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [phase, lastScorerWasMe]);
 
   // Navigate home on disconnect.
   useEffect(() => {
