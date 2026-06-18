@@ -1,17 +1,21 @@
 /**
- * gameLoop – host-side game state machine.
+ * gameLoop – host-side state machine for the Number Guessing game.
  *
- * Only the host phone runs this module.  The joiner is purely reactive and
- * drives its local UI from the BT messages this module emits.
+ * Only the host phone runs this module. The joiner is purely reactive
+ * and drives its local UI from the BT messages this module emits.
  *
- * Tiebreak rule: receipt-order at host.
- *   • If joiner's TAP arrives before host taps locally → joiner wins.
- *   • If host taps before TAP message arrives         → host wins.
- *   • isRoundResolved guards against double-scoring (double-tap / race).
+ * Round rules:
+ *   - Host picks a secret number 1–100.
+ *   - Joiner gets MAX_ATTEMPTS guesses.
+ *   - Correct guess → joiner wins the round.
+ *   - All attempts exhausted → host wins the round.
+ *   - First to win ROUNDS_TO_WIN rounds wins the match.
  */
 
 import { bluetoothManager } from '../bluetooth/BluetoothManager';
-import { pickShape, type Shape } from './shapes';
+
+const MAX_ATTEMPTS = 4;
+const ROUNDS_TO_WIN = 3;
 
 // ---------------------------------------------------------------------------
 // State shape
@@ -20,11 +24,12 @@ import { pickShape, type Shape } from './shapes';
 export interface GameState {
   hostScore: number;
   joinerScore: number;
-  currentShape: Shape | null;
-  /** Prevents a second tap from scoring once a winner for this round is decided. */
-  isRoundResolved: boolean;
-  /** True only after the revealDelay has elapsed — taps before this are ignored. */
+  secretNumber: number | null;
+  currentAttempt: number;
   isRoundActive: boolean;
+  lastGuessValue: number | null;
+  lastGuessResult: 'higher' | 'lower' | 'correct' | null;
+  lastRoundWinner: 'host' | 'joiner' | null;
 }
 
 type StateChangeHandler = (state: GameState) => void;
@@ -37,29 +42,18 @@ class GameLoop {
   private state: GameState = {
     hostScore: 0,
     joinerScore: 0,
-    currentShape: null,
-    isRoundResolved: false,
+    secretNumber: null,
+    currentAttempt: 0,
     isRoundActive: false,
+    lastGuessValue: null,
+    lastGuessResult: null,
+    lastRoundWinner: null,
   };
 
   private onStateChange: StateChangeHandler | null = null;
 
-  /** Timer ID for the reveal-delay timeout so it can be cancelled on reset. */
-  private _revealTimer: ReturnType<typeof setTimeout> | null = null;
-
-  // ---------------------------------------------------------------------------
-  // Private helpers
-  // ---------------------------------------------------------------------------
-
   private _notify(): void {
     this.onStateChange?.({ ...this.state });
-  }
-
-  private _clearRevealTimer(): void {
-    if (this._revealTimer !== null) {
-      clearTimeout(this._revealTimer);
-      this._revealTimer = null;
-    }
   }
 
   private _sendScoreUpdate(): void {
@@ -74,113 +68,107 @@ class GameLoop {
   // Public API
   // ---------------------------------------------------------------------------
 
-  /**
-   * Initialises (or re-initialises) the game loop.
-   * Resets all scores to zero and wires the state-change callback.
-   */
   init(onChange: StateChangeHandler): void {
-    this._clearRevealTimer();
     this.onStateChange = onChange;
     this.state = {
       hostScore: 0,
       joinerScore: 0,
-      currentShape: null,
-      isRoundResolved: false,
+      secretNumber: null,
+      currentAttempt: 0,
       isRoundActive: false,
+      lastGuessValue: null,
+      lastGuessResult: null,
+      lastRoundWinner: null,
     };
     this._notify();
   }
 
-  /**
-   * Picks a random shape, broadcasts ROUND_START, and arms the round after
-   * the reveal delay.
-   */
-  startRound(): void {
-    this._clearRevealTimer();
-
-    const shape = pickShape();
-    const revealDelay = 500;
-
+  startRound(secretNumber: number): void {
     this.state = {
       ...this.state,
-      currentShape: shape,
-      isRoundResolved: false,
-      isRoundActive: false,
+      secretNumber,
+      currentAttempt: 0,
+      isRoundActive: true,
+      lastGuessValue: null,
+      lastGuessResult: null,
+      lastRoundWinner: null,
     };
-
-    bluetoothManager.sendMessage({ type: 'ROUND_START', shape, revealDelay });
-
-    this._revealTimer = setTimeout(() => {
-      this._revealTimer = null;
-      this.state = { ...this.state, isRoundActive: true };
-      this._notify();
-    }, revealDelay);
+    bluetoothManager.sendMessage({ type: 'ROUND_START' });
+    this._notify();
   }
 
-  /**
-   * Called when the host player taps.
-   * Ignored if the round is not yet active or already resolved.
-   */
-  handleHostTap(): void {
-    if (!this.state.isRoundActive || this.state.isRoundResolved) {
+  handleJoinerGuess(value: number, attempt: number): void {
+    if (!this.state.isRoundActive || this.state.secretNumber === null) {
       return;
     }
 
-    this.state = {
-      ...this.state,
-      isRoundResolved: true,
-      isRoundActive: false,
-      hostScore: this.state.hostScore + 1,
-    };
+    const { secretNumber } = this.state;
+    let result: 'higher' | 'lower' | 'correct';
 
-    this._sendScoreUpdate();
+    if (value === secretNumber) {
+      result = 'correct';
+    } else if (value < secretNumber) {
+      result = 'higher';
+    } else {
+      result = 'lower';
+    }
 
-    if (this.state.hostScore >= 5) {
-      bluetoothManager.sendMessage({ type: 'MATCH_END', winner: 'host' });
+    const attemptsLeft = MAX_ATTEMPTS - attempt;
+    const roundOver = result === 'correct' || attemptsLeft === 0;
+
+    bluetoothManager.sendMessage({
+      type: 'GUESS_RESULT',
+      guessedValue: value,
+      result,
+      attempt,
+      attemptsLeft,
+    });
+
+    if (roundOver) {
+      const roundWinner: 'host' | 'joiner' = result === 'correct' ? 'joiner' : 'host';
+
+      this.state = {
+        ...this.state,
+        isRoundActive: false,
+        lastGuessValue: value,
+        lastGuessResult: result,
+        lastRoundWinner: roundWinner,
+        hostScore: roundWinner === 'host' ? this.state.hostScore + 1 : this.state.hostScore,
+        joinerScore: roundWinner === 'joiner' ? this.state.joinerScore + 1 : this.state.joinerScore,
+      };
+
+      this._sendScoreUpdate();
+
+      if (this.state.hostScore >= ROUNDS_TO_WIN || this.state.joinerScore >= ROUNDS_TO_WIN) {
+        const matchWinner = this.state.hostScore >= ROUNDS_TO_WIN ? 'host' : 'joiner';
+        bluetoothManager.sendMessage({ type: 'MATCH_END', winner: matchWinner });
+      }
+    } else {
+      this.state = {
+        ...this.state,
+        currentAttempt: attempt,
+        lastGuessValue: value,
+        lastGuessResult: result,
+      };
     }
 
     this._notify();
   }
 
-  /**
-   * Called when a TAP message arrives from the joiner.
-   * Ignored if the round is not yet active or already resolved (late tap).
-   */
-  handleJoinerTap(): void {
-    if (!this.state.isRoundActive || this.state.isRoundResolved) {
-      return;
-    }
-
-    this.state = {
-      ...this.state,
-      isRoundResolved: true,
-      isRoundActive: false,
-      joinerScore: this.state.joinerScore + 1,
-    };
-
-    this._sendScoreUpdate();
-
-    if (this.state.joinerScore >= 5) {
-      bluetoothManager.sendMessage({ type: 'MATCH_END', winner: 'joiner' });
-    }
-
-    this._notify();
-  }
-
-  /** Resets scores and round state for a new match. */
   resetMatch(): void {
-    this._clearRevealTimer();
     this.state = {
       hostScore: 0,
       joinerScore: 0,
-      currentShape: null,
-      isRoundResolved: false,
+      secretNumber: null,
+      currentAttempt: 0,
       isRoundActive: false,
+      lastGuessValue: null,
+      lastGuessResult: null,
+      lastRoundWinner: null,
     };
     this._notify();
   }
 
-  /** Returns a snapshot of the current game state. */
   getState(): GameState {
     return { ...this.state };
   }

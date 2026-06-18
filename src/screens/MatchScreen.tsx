@@ -1,33 +1,30 @@
 /**
- * MatchScreen – the heart of TapBattle.
+ * MatchScreen – Number Guessing Game.
  *
- * Driven by useGameLoop(role). Renders different UI for each GamePhase:
- *   lobby          → scoreboard + "Start Round" (host) / "Waiting…" (joiner)
- *   countdown      → scoreboard + animated 3-2-1 digits
- *   active         → scoreboard + full-screen tappable shape zone
- *   awaitingVerdict→ scoreboard + "Tapped!" text
- *   scored         → scoreboard + "You got it! +1" / "They got it! +1"
- *   matchEnd       → navigate to ResultScreen
+ * Host path:
+ *   lobby      → pick a secret number (1–100), press "Set Number"
+ *   numberSet  → waiting for joiner guesses; shows attempt counter
+ *   guessResult→ brief flash: "Joiner guessed X — Higher/Lower/Correct!"
+ *   roundEnd   → shows round winner + scores; "Next Round" button
+ *   matchEnd   → navigate to ResultScreen
  *
- * Disconnect guard: on connectionState === 'error' → navigate to Home.
+ * Joiner path:
+ *   lobby         → "Waiting for host…"
+ *   numberSet     → number picker + guess history + "Guess!" button
+ *   awaitingResult→ "Waiting for result…"
+ *   guessResult   → "Higher!" / "Lower!" / "Correct!" flash
+ *   roundEnd      → shows round winner + scores; waits for next round
+ *   matchEnd      → navigate to ResultScreen
  */
 
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Animated,
-  Pressable,
   StyleSheet,
   Text,
   TouchableOpacity,
   View,
 } from 'react-native';
-import Reanimated, {
-  useSharedValue,
-  useAnimatedStyle,
-  withSpring,
-  withSequence,
-  withTiming,
-} from 'react-native-reanimated';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import {
   useNavigation,
@@ -36,10 +33,8 @@ import {
   type RouteProp,
 } from '@react-navigation/native';
 import { colors } from '../theme/colors';
-import { SHAPE_COLORS } from '../game/shapes';
 import { useGameLoop } from '../hooks/useGameLoop';
-import { useBluetooth } from '../hooks/useBluetooth';
-import { useAudio } from '../hooks/useAudio';
+import { bluetoothManager } from '../bluetooth/BluetoothManager';
 import type { RootStackParamList } from '../../App';
 
 type MatchRouteProp = RouteProp<RootStackParamList, 'Match'>;
@@ -70,37 +65,13 @@ function Scoreboard({
         THEM:{' '}
         <Text style={styles.scoreNumber}>{theirScore}</Text>
       </Text>
+      <Text style={styles.scoreSubtext}>First to 3 wins</Text>
     </View>
   );
 }
 
 // ---------------------------------------------------------------------------
-// Countdown digit – animates scale-in on each new value
-// ---------------------------------------------------------------------------
-
-function CountdownDigit({ value }: { value: number }) {
-  const scale = useRef(new Animated.Value(0.5)).current;
-
-  useEffect(() => {
-    // Reset and spring-in on each new value.
-    scale.setValue(0.5);
-    Animated.spring(scale, {
-      toValue: 1,
-      useNativeDriver: true,
-      friction: 4,
-      tension: 120,
-    }).start();
-  }, [value, scale]);
-
-  return (
-    <Animated.Text style={[styles.countdownDigit, { transform: [{ scale }] }]}>
-      {value}
-    </Animated.Text>
-  );
-}
-
-// ---------------------------------------------------------------------------
-// PulsingText – gently fades in/out for "Waiting…" texts
+// PulsingText
 // ---------------------------------------------------------------------------
 
 function PulsingText({ text, style }: { text: string; style?: object }) {
@@ -109,24 +80,89 @@ function PulsingText({ text, style }: { text: string; style?: object }) {
   useEffect(() => {
     const anim = Animated.loop(
       Animated.sequence([
-        Animated.timing(opacity, {
-          toValue: 0.3,
-          duration: 800,
-          useNativeDriver: true,
-        }),
-        Animated.timing(opacity, {
-          toValue: 1,
-          duration: 800,
-          useNativeDriver: true,
-        }),
+        Animated.timing(opacity, { toValue: 0.3, duration: 800, useNativeDriver: true }),
+        Animated.timing(opacity, { toValue: 1, duration: 800, useNativeDriver: true }),
       ]),
     );
     anim.start();
     return () => anim.stop();
   }, [opacity]);
 
+  return <Animated.Text style={[style, { opacity }]}>{text}</Animated.Text>;
+}
+
+// ---------------------------------------------------------------------------
+// NumberPicker – tap +/- to choose a number in [1, 100]
+// ---------------------------------------------------------------------------
+
+function NumberPicker({
+  value,
+  onChange,
+  disabled,
+}: {
+  value: number;
+  onChange: (n: number) => void;
+  disabled?: boolean;
+}) {
+  const clamp = (n: number) => Math.min(100, Math.max(1, n));
+
+  const btn = (label: string, delta: number) => (
+    <TouchableOpacity
+      key={label}
+      style={[styles.stepBtn, disabled && styles.stepBtnDisabled]}
+      onPress={() => !disabled && onChange(clamp(value + delta))}
+      activeOpacity={0.7}>
+      <Text style={[styles.stepBtnText, disabled && styles.stepBtnTextDisabled]}>
+        {label}
+      </Text>
+    </TouchableOpacity>
+  );
+
   return (
-    <Animated.Text style={[style, { opacity }]}>{text}</Animated.Text>
+    <View style={styles.pickerRow}>
+      {btn('−10', -10)}
+      {btn('−1', -1)}
+      <View style={styles.numberDisplay}>
+        <Text style={styles.numberDisplayText}>{value}</Text>
+      </View>
+      {btn('+1', 1)}
+      {btn('+10', 10)}
+    </View>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// GuessHistory – list of previous guesses with result hints
+// ---------------------------------------------------------------------------
+
+function GuessHistory({
+  history,
+}: {
+  history: Array<{ value: number; result: 'higher' | 'lower' | 'correct' }>;
+}) {
+  if (history.length === 0) {
+    return null;
+  }
+
+  const resultLabel = (r: 'higher' | 'lower' | 'correct') => {
+    if (r === 'higher') { return { text: '▲ Higher', color: colors.primaryAction }; }
+    if (r === 'lower')  { return { text: '▼ Lower',  color: colors.scoreAccent }; }
+    return { text: '✓ Correct', color: colors.connectedGreen };
+  };
+
+  return (
+    <View style={styles.historyContainer}>
+      {history.map((g, i) => {
+        const { text, color } = resultLabel(g.result);
+        return (
+          <View key={i} style={styles.historyRow}>
+            <Text style={styles.historyAttempt}>#{i + 1}</Text>
+            <Text style={styles.historyValue}>{g.value}</Text>
+            <Text style={[styles.historyResult, { color }]}>{text}</Text>
+          </View>
+        );
+      })}
+    </View>
   );
 }
 
@@ -143,52 +179,38 @@ export function MatchScreen() {
     phase,
     hostScore,
     joinerScore,
-    currentShape,
-    lastScorerWasMe,
+    currentAttempt,
+    maxAttempts,
+    guessHistory,
+    lastGuessValue,
+    lastGuessResult,
+    lastRoundWinner,
     matchWinner,
-    countdownValue,
     startRound,
-    handleTap,
+    submitGuess,
+    nextRound,
   } = useGameLoop(role);
 
-  const { connectionState } = useBluetooth();
+  // Local number picker value (shared by host "set" and joiner "guess" screens).
+  const [pickedNumber, setPickedNumber] = useState(50);
 
-  const { playTap } = useAudio();
+  // Host-only: remember the secret number to show it in roundEnd.
+  const secretNumberRef = useRef<number>(50);
 
-  // Reanimated shared values for shape spring reveal + tap pulse
-  const shapeScale = useSharedValue(0);
-  const shapeOpacity = useSharedValue(0);
-
-  const shapeStyle = useAnimatedStyle(() => ({
-    transform: [{ scale: shapeScale.value }],
-    opacity: shapeOpacity.value,
-  }));
-
-  // Spring reveal when phase transitions to 'active'
+  // Reset picker when entering a new lobby or numberSet.
   useEffect(() => {
-    if (phase === 'active') {
-      shapeScale.value = 0;
-      shapeOpacity.value = 0;
-      shapeScale.value = withSpring(1, { damping: 12, stiffness: 180 });
-      shapeOpacity.value = withTiming(1, { duration: 200 });
+    if (phase === 'lobby' || phase === 'numberSet') {
+      setPickedNumber(50);
     }
-  // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [phase]);
 
-  // Play tap sound + haptic on the scoring device only.
+  // Navigate home if the BT connection drops unexpectedly.
   useEffect(() => {
-    if (phase === 'scored' && lastScorerWasMe === true) {
-      playTap();
-    }
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [phase, lastScorerWasMe]);
-
-  // Navigate home on disconnect.
-  useEffect(() => {
-    if (connectionState === 'error') {
+    const unsub = bluetoothManager.onDisconnect(() => {
       navigation.navigate('Home');
-    }
-  }, [connectionState, navigation]);
+    });
+    return unsub;
+  }, [navigation]);
 
   // Navigate to Result when the match ends.
   useEffect(() => {
@@ -197,20 +219,10 @@ export function MatchScreen() {
     }
   }, [phase, matchWinner, role, navigation]);
 
-  // Tap handler: pulse animation then delegate to game logic
-  const onTap = () => {
-    shapeScale.value = withSequence(
-      withSpring(1.3, { damping: 8 }),
-      withSpring(1, { damping: 12 }),
-    );
-    handleTap();
+  const handleSetNumber = () => {
+    secretNumberRef.current = pickedNumber;
+    startRound(pickedNumber);
   };
-
-  // Derive tap zone background color from current shape.
-  const tapZoneBg =
-    currentShape != null
-      ? SHAPE_COLORS[currentShape] + '1A' // 10 % opacity hex
-      : colors.screenBackground;
 
   // ---------------------------------------------------------------------------
   // Phase renders
@@ -218,72 +230,167 @@ export function MatchScreen() {
 
   const renderPhaseContent = () => {
     switch (phase) {
+
+      // -----------------------------------------------------------------------
+      // LOBBY
+      // -----------------------------------------------------------------------
       case 'lobby':
         return (
           <View style={styles.phaseContainer}>
             {role === 'host' ? (
-              <TouchableOpacity
-                style={styles.primaryButton}
-                onPress={startRound}
-                activeOpacity={0.85}>
-                <Text style={styles.primaryButtonText}>Start Round</Text>
-              </TouchableOpacity>
+              <>
+                <Text style={styles.phaseTitle}>Pick Your Secret Number</Text>
+                <Text style={styles.phaseSubtitle}>Choose a number from 1 to 100</Text>
+                <NumberPicker value={pickedNumber} onChange={setPickedNumber} />
+                <TouchableOpacity
+                  style={styles.primaryButton}
+                  onPress={handleSetNumber}
+                  activeOpacity={0.85}>
+                  <Text style={styles.primaryButtonText}>Set Number</Text>
+                </TouchableOpacity>
+              </>
             ) : (
               <PulsingText
-                text="Waiting for partner…"
+                text="Waiting for host to set their number…"
                 style={styles.waitingText}
               />
             )}
           </View>
         );
 
-      case 'countdown':
+      // -----------------------------------------------------------------------
+      // NUMBER SET (round active)
+      // -----------------------------------------------------------------------
+      case 'numberSet':
         return (
           <View style={styles.phaseContainer}>
-            <CountdownDigit value={countdownValue} />
+            {role === 'host' ? (
+              <>
+                <Text style={styles.phaseTitle}>Waiting for Guess</Text>
+                <Text style={styles.phaseSubtitle}>
+                  Joiner is on attempt {currentAttempt + 1} of {maxAttempts}
+                </Text>
+                <GuessHistory history={guessHistory} />
+              </>
+            ) : (
+              <>
+                <Text style={styles.phaseTitle}>Guess the Number!</Text>
+                <Text style={styles.phaseSubtitle}>
+                  Attempt {currentAttempt + 1} of {maxAttempts}
+                </Text>
+                <GuessHistory history={guessHistory} />
+                <NumberPicker value={pickedNumber} onChange={setPickedNumber} />
+                <TouchableOpacity
+                  style={styles.primaryButton}
+                  onPress={() => submitGuess(pickedNumber)}
+                  activeOpacity={0.85}>
+                  <Text style={styles.primaryButtonText}>Guess!</Text>
+                </TouchableOpacity>
+              </>
+            )}
           </View>
         );
 
-      case 'active':
-        return (
-          <Pressable
-            style={[styles.tapZone, { backgroundColor: tapZoneBg }]}
-            onPress={onTap}>
-            <Reanimated.View style={shapeStyle}>
-              <Text style={styles.shapeEmoji}>
-                {currentShape ?? ''}
-              </Text>
-            </Reanimated.View>
-          </Pressable>
-        );
-
-      case 'awaitingVerdict':
+      // -----------------------------------------------------------------------
+      // AWAITING RESULT
+      // -----------------------------------------------------------------------
+      case 'awaitingResult':
         return (
           <View style={styles.phaseContainer}>
-            <Text style={styles.waitingText}>Tapped!</Text>
+            <PulsingText text="Waiting for result…" style={styles.waitingText} />
           </View>
         );
 
-      case 'scored': {
-        const didIScore = lastScorerWasMe === true;
+      // -----------------------------------------------------------------------
+      // GUESS RESULT flash
+      // -----------------------------------------------------------------------
+      case 'guessResult': {
+        const isHigher  = lastGuessResult === 'higher';
+        const isCorrect = lastGuessResult === 'correct';
+
+        const resultColor = isCorrect
+          ? colors.connectedGreen
+          : isHigher
+          ? colors.primaryAction
+          : colors.scoreAccent;
+
+        const resultLabel = isCorrect
+          ? 'Correct! 🎉'
+          : isHigher
+          ? '▲  Higher!'
+          : '▼  Lower!';
+
         return (
           <View style={styles.phaseContainer}>
-            <Text
-              style={[
-                styles.scoredText,
-                { color: didIScore ? colors.primaryAction : colors.textSecondary },
-              ]}>
-              {didIScore ? 'You got it! +1' : 'They got it! +1'}
+            <Text style={styles.guessedValueLabel}>
+              {role === 'host' ? 'Joiner guessed' : 'You guessed'}
             </Text>
+            <Text style={styles.guessedValue}>{lastGuessValue}</Text>
+            <Text style={[styles.resultLabel, { color: resultColor }]}>
+              {resultLabel}
+            </Text>
+            {!isCorrect && lastGuessResult !== null && (
+              <Text style={styles.hintText}>
+                {role === 'joiner'
+                  ? `The number is ${isHigher ? 'higher' : 'lower'} than ${lastGuessValue}`
+                  : `Your number is ${isHigher ? 'higher' : 'lower'} than ${lastGuessValue}`}
+              </Text>
+            )}
           </View>
         );
       }
 
-      case 'matchEnd':
-        // Navigation happens in useEffect above; show a brief placeholder.
+      // -----------------------------------------------------------------------
+      // ROUND END
+      // -----------------------------------------------------------------------
+      case 'roundEnd': {
+        const iWonRound =
+          (role === 'host' && lastRoundWinner === 'host') ||
+          (role === 'joiner' && lastRoundWinner === 'joiner');
+
+        const roundResultColor = iWonRound ? colors.primaryAction : colors.textSecondary;
+        const hostWon = lastRoundWinner === 'host';
+
         return (
           <View style={styles.phaseContainer}>
-            <Text style={styles.waitingText}>Match over!</Text>
+            <Text style={styles.roundEndEmoji}>{iWonRound ? '🎉' : '😅'}</Text>
+            <Text style={[styles.roundEndHeadline, { color: roundResultColor }]}>
+              {iWonRound ? 'You won this round!' : 'They won this round!'}
+            </Text>
+            {hostWon && role === 'host' && (
+              <Text style={styles.hintText}>
+                The number was {secretNumberRef.current} — joiner ran out of guesses!
+              </Text>
+            )}
+            {hostWon && role === 'joiner' && guessHistory.length > 0 && (
+              <Text style={styles.hintText}>
+                You used all {maxAttempts} guesses without finding it.
+              </Text>
+            )}
+            {role === 'host' ? (
+              <TouchableOpacity
+                style={[styles.primaryButton, styles.nextRoundButton]}
+                onPress={nextRound}
+                activeOpacity={0.85}>
+                <Text style={styles.primaryButtonText}>Next Round</Text>
+              </TouchableOpacity>
+            ) : (
+              <PulsingText
+                text="Waiting for next round…"
+                style={[styles.waitingText, styles.nextRoundWait]}
+              />
+            )}
+          </View>
+        );
+      }
+
+      // -----------------------------------------------------------------------
+      // MATCH END placeholder (navigation fires via useEffect)
+      // -----------------------------------------------------------------------
+      case 'matchEnd':
+        return (
+          <View style={styles.phaseContainer}>
+            <PulsingText text="Match over!" style={styles.waitingText} />
           </View>
         );
 
@@ -311,7 +418,7 @@ const styles = StyleSheet.create({
   },
 
   scoreboard: {
-    paddingVertical: 20,
+    paddingVertical: 16,
     paddingHorizontal: 24,
     alignItems: 'center',
     backgroundColor: colors.cardSurface,
@@ -335,49 +442,177 @@ const styles = StyleSheet.create({
     color: colors.scoreAccent,
   },
 
-  // Generic centered container for non-tap phases.
+  scoreSubtext: {
+    fontSize: 12,
+    color: colors.textMuted,
+    marginTop: 4,
+    letterSpacing: 0.5,
+  },
+
   phaseContainer: {
     flex: 1,
     alignItems: 'center',
     justifyContent: 'center',
-    paddingHorizontal: 32,
+    paddingHorizontal: 28,
+    gap: 16,
   },
 
-  // Full-screen pressable tap zone (active phase).
-  tapZone: {
-    flex: 1,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-
-  shapeEmoji: {
-    fontSize: 100,
+  phaseTitle: {
+    fontSize: 26,
+    fontWeight: '800',
+    color: colors.textPrimary,
     textAlign: 'center',
+    letterSpacing: -0.3,
   },
 
-  countdownDigit: {
-    fontSize: 120,
-    fontWeight: '900',
-    color: colors.countdownColor,
-    textAlign: 'center',
-  },
-
-  waitingText: {
-    fontSize: 20,
+  phaseSubtitle: {
+    fontSize: 16,
     color: colors.textSecondary,
     textAlign: 'center',
   },
 
-  scoredText: {
-    fontSize: 32,
-    fontWeight: '800',
+  waitingText: {
+    fontSize: 18,
+    color: colors.textSecondary,
     textAlign: 'center',
   },
 
+  // Number Picker
+  pickerRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    marginVertical: 8,
+  },
+
+  stepBtn: {
+    backgroundColor: colors.secondaryAction,
+    borderRadius: 14,
+    paddingVertical: 12,
+    paddingHorizontal: 14,
+    alignItems: 'center',
+    justifyContent: 'center',
+    minWidth: 52,
+  },
+
+  stepBtnDisabled: {
+    opacity: 0.4,
+  },
+
+  stepBtnText: {
+    fontSize: 15,
+    fontWeight: '700',
+    color: colors.secondaryActionText,
+  },
+
+  stepBtnTextDisabled: {
+    color: colors.textMuted,
+  },
+
+  numberDisplay: {
+    backgroundColor: colors.cardSurface,
+    borderRadius: 20,
+    paddingVertical: 16,
+    paddingHorizontal: 28,
+    alignItems: 'center',
+    shadowColor: '#000',
+    shadowOpacity: 0.06,
+    shadowOffset: { width: 0, height: 2 },
+    shadowRadius: 6,
+    elevation: 2,
+    minWidth: 80,
+  },
+
+  numberDisplayText: {
+    fontSize: 40,
+    fontWeight: '900',
+    color: colors.textPrimary,
+    textAlign: 'center',
+  },
+
+  // Guess History
+  historyContainer: {
+    width: '100%',
+    gap: 6,
+  },
+
+  historyRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: colors.cardSurface,
+    borderRadius: 12,
+    paddingVertical: 8,
+    paddingHorizontal: 16,
+    gap: 12,
+  },
+
+  historyAttempt: {
+    fontSize: 13,
+    fontWeight: '600',
+    color: colors.textMuted,
+    width: 24,
+  },
+
+  historyValue: {
+    fontSize: 18,
+    fontWeight: '800',
+    color: colors.textPrimary,
+    width: 40,
+  },
+
+  historyResult: {
+    fontSize: 14,
+    fontWeight: '700',
+    flex: 1,
+  },
+
+  // Guess Result phase
+  guessedValueLabel: {
+    fontSize: 16,
+    color: colors.textSecondary,
+    textAlign: 'center',
+  },
+
+  guessedValue: {
+    fontSize: 72,
+    fontWeight: '900',
+    color: colors.textPrimary,
+    textAlign: 'center',
+    lineHeight: 80,
+  },
+
+  resultLabel: {
+    fontSize: 36,
+    fontWeight: '900',
+    textAlign: 'center',
+    letterSpacing: -0.5,
+  },
+
+  hintText: {
+    fontSize: 15,
+    color: colors.textSecondary,
+    textAlign: 'center',
+    marginTop: 4,
+  },
+
+  // Round End phase
+  roundEndEmoji: {
+    fontSize: 64,
+    textAlign: 'center',
+  },
+
+  roundEndHeadline: {
+    fontSize: 30,
+    fontWeight: '900',
+    textAlign: 'center',
+    letterSpacing: -0.3,
+  },
+
+  // Buttons
   primaryButton: {
     backgroundColor: colors.primaryAction,
     borderRadius: 24,
-    paddingVertical: 20,
+    paddingVertical: 18,
     paddingHorizontal: 48,
     alignItems: 'center',
     shadowColor: colors.primaryAction,
@@ -391,5 +626,13 @@ const styles = StyleSheet.create({
     fontSize: 20,
     fontWeight: '800',
     color: '#FFFFFF',
+  },
+
+  nextRoundButton: {
+    marginTop: 28,
+  },
+
+  nextRoundWait: {
+    marginTop: 24,
   },
 });

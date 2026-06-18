@@ -6,82 +6,82 @@
  *   background thread; the JS await resolves when a peer connects or times out).
  * - Joiner calls connectToDevice() → BluetoothClassic.connectToDevice().
  * - All outgoing messages are newline-terminated JSON.
- * - Incoming data is accumulated in a string buffer and split on '\n' so that
- *   concatenated TCP-style BT stream chunks are handled correctly.
+ * - Incoming data: the library's DelimitedStringDeviceConnectionImpl fires
+ *   onDataReceived once per complete delimited message (delimiter stripped).
+ *   We also keep a buffer to handle the rare case where the delimiter is not
+ *   stripped (e.g. raw-mode connection) or multiple messages arrive at once.
  */
 
 import BluetoothClassic from 'react-native-bluetooth-classic';
 import type BluetoothDevice from 'react-native-bluetooth-classic/lib/BluetoothDevice';
-import type { BluetoothEventSubscription } from 'react-native-bluetooth-classic/lib/BluetoothEvent';
+import type {
+  BluetoothEventSubscription,
+  BluetoothDeviceEvent,
+} from 'react-native-bluetooth-classic/lib/BluetoothEvent';
 import type { StandardOptions } from 'react-native-bluetooth-classic/lib/BluetoothNativeModule';
 import { APP_UUID, GameMessage, parseMessage } from './protocol';
 
-/** Extends StandardOptions to carry the service UUID (not in the public typings). */
 interface UuidOptions extends StandardOptions {
   uuid: string;
   serviceName?: string;
 }
 
 type MessageHandler = (msg: GameMessage) => void;
+type DisconnectHandler = () => void;
 
 class BluetoothManager {
-  // The currently connected peer device (null when not connected).
   connectedDevice: BluetoothDevice | null = null;
 
-  // Accumulates partial data between onDataReceived events.
   private _lineBuffer: string = '';
-
-  // Active read subscription (must be removed on disconnect).
   private _readSubscription: BluetoothEventSubscription | null = null;
-
-  // Registered application-level message handlers.
+  private _disconnectSubscription: BluetoothEventSubscription | null = null;
   private _handlers: Set<MessageHandler> = new Set();
+  private _disconnectHandlers: Set<DisconnectHandler> = new Set();
 
   // ---------------------------------------------------------------------------
   // Private helpers
   // ---------------------------------------------------------------------------
 
-  /**
-   * Attaches the onDataReceived listener to the connected device and wires up
-   * the line-accumulation buffer.
-   */
-  private _registerReadListener(): void {
-    if (!this.connectedDevice) {
-      return;
+  private _processBuffer(): void {
+    // Try newline-delimited splitting first (raw-mode or multi-message events).
+    const lines = this._lineBuffer.split('\n');
+    // The last element is an incomplete fragment (or '' if buffer ends with \n).
+    this._lineBuffer = lines.pop() ?? '';
+
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed) { continue; }
+      const msg = parseMessage(trimmed);
+      if (msg !== null) { this._emit(msg); }
     }
 
-    this._lineBuffer = '';
-
-    this._readSubscription = this.connectedDevice.onDataReceived(event => {
-      // Append the new chunk to whatever was left from the previous event.
-      this._lineBuffer += event.data;
-
-      // Split on newlines – every element except the last is a complete line.
-      const lines = this._lineBuffer.split('\n');
-
-      // The last element is an incomplete fragment (or '' if the chunk ended
-      // with '\n'). Keep it in the buffer.
-      this._lineBuffer = lines.pop() ?? '';
-
-      for (const line of lines) {
-        const trimmed = line.trim();
-        if (trimmed.length === 0) {
-          continue;
-        }
-        const msg = parseMessage(trimmed);
-        if (msg !== null) {
-          this._emit(msg);
-        }
+    // The library's DelimitedStringDeviceConnectionImpl fires onDataReceived
+    // once per complete message with the \n already stripped.  After the split
+    // above the whole message sits in _lineBuffer with no newline.  Try to
+    // parse it directly.
+    const buffered = this._lineBuffer.trim();
+    if (buffered) {
+      const msg = parseMessage(buffered);
+      if (msg !== null) {
+        this._emit(msg);
+        this._lineBuffer = '';
       }
-    });
+    }
   }
 
-  /** Distributes a parsed message to all registered handlers. */
   private _emit(msg: GameMessage): void {
     this._handlers.forEach(h => h(msg));
   }
 
-  /** Removes the current read subscription, if any. */
+  private _registerReadListener(): void {
+    if (!this.connectedDevice) { return; }
+    this._lineBuffer = '';
+    this._readSubscription = this.connectedDevice.onDataReceived(event => {
+      this._lineBuffer += (event.data as string);
+      this._processBuffer();
+    });
+  }
+
   private _removeReadListener(): void {
     if (this._readSubscription) {
       this._readSubscription.remove();
@@ -89,68 +89,62 @@ class BluetoothManager {
     }
   }
 
+  /**
+   * Listens for unexpected disconnects from the remote device.
+   * Only fires for unexpected disconnects — not when disconnect() is called
+   * intentionally.
+   */
+  private _registerDisconnectListener(): void {
+    this._disconnectSubscription?.remove();
+    const connAddr = this.connectedDevice?.address ?? '';
+
+    this._disconnectSubscription = BluetoothClassic.onDeviceDisconnected(
+      (event: BluetoothDeviceEvent) => {
+        if (event.device?.address === connAddr) {
+          this._removeReadListener();
+          this._lineBuffer = '';
+          this.connectedDevice = null;
+          this._disconnectHandlers.forEach(h => h());
+        }
+      },
+    );
+  }
+
   // ---------------------------------------------------------------------------
   // Public API
   // ---------------------------------------------------------------------------
 
-  /**
-   * Opens an RFCOMM server socket and waits for the partner to connect.
-   *
-   * @param onConnected Called on the JS thread once a peer has connected.
-   * @param onError     Called with a human-readable error string on failure.
-   * @param timeoutMs   How long (ms) to wait before giving up. Default 60 s.
-   */
   async startAsHost(
     onConnected: () => void,
     onError: (err: string) => void,
     timeoutMs: number = 60_000,
   ): Promise<void> {
-    // Set up a timeout that calls cancelAccept() and surfaces the error.
     let timedOut = false;
     const timeoutId = setTimeout(async () => {
       timedOut = true;
-      try {
-        await BluetoothClassic.cancelAccept();
-      } catch {
-        // Ignore – the accept may have already resolved.
-      }
+      try { await BluetoothClassic.cancelAccept(); } catch { /* ignore */ }
       onError('TIMEOUT');
     }, timeoutMs);
 
     try {
-      // accept() blocks on the Java side until a client connects or it is cancelled.
-      const acceptOptions: UuidOptions = {
-        uuid: APP_UUID,
-        serviceName: 'TapBattle',
-      };
+      const acceptOptions: UuidOptions = { uuid: APP_UUID, serviceName: 'TapBattle' };
       const device = await BluetoothClassic.accept(acceptOptions);
 
       clearTimeout(timeoutId);
-
-      if (timedOut) {
-        // The accept resolved just as the timeout fired – ignore.
-        return;
-      }
+      if (timedOut) { return; }
 
       this.connectedDevice = device;
       this._registerReadListener();
+      this._registerDisconnectListener();
       onConnected();
     } catch (err: unknown) {
       clearTimeout(timeoutId);
       if (!timedOut) {
-        const message = err instanceof Error ? err.message : String(err);
-        onError(message);
+        onError(err instanceof Error ? err.message : String(err));
       }
     }
   }
 
-  /**
-   * Connects to a bonded device by its Bluetooth address.
-   *
-   * @param address     The Bluetooth MAC address of the host device.
-   * @param onConnected Called when the connection is established.
-   * @param onError     Called with a human-readable error string on failure.
-   */
   async connectToDevice(
     address: string,
     onConnected: () => void,
@@ -162,57 +156,45 @@ class BluetoothManager {
 
       this.connectedDevice = device;
       this._registerReadListener();
+      this._registerDisconnectListener();
       onConnected();
     } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : String(err);
-      onError(message);
+      onError(err instanceof Error ? err.message : String(err));
     }
   }
 
-  /**
-   * Serialises and sends a GameMessage to the connected device.
-   * Appends '\n' as the message delimiter.
-   * Silently no-ops if there is no connected device.
-   */
   sendMessage(msg: GameMessage): void {
-    if (!this.connectedDevice) {
-      return;
-    }
+    if (!this.connectedDevice) { return; }
     const payload = JSON.stringify(msg) + '\n';
-    // Fire and forget – errors are not surfaced intentionally.
-    this.connectedDevice.write(payload).catch(() => {
-      // Ignore write errors silently.
+    this.connectedDevice.write(payload).catch((err: unknown) => {
+      console.warn('[BT] write error:', err);
     });
   }
 
-  /**
-   * Registers a message handler.
-   *
-   * @returns An unsubscribe function that removes this handler.
-   */
   onMessage(handler: MessageHandler): () => void {
     this._handlers.add(handler);
-    return () => {
-      this._handlers.delete(handler);
-    };
+    return () => { this._handlers.delete(handler); };
   }
 
-  /**
-   * Disconnects from the current device, clears the line buffer, and removes
-   * the read listener.
-   */
+  /** Register a handler that fires when the remote device disconnects unexpectedly. */
+  onDisconnect(handler: DisconnectHandler): () => void {
+    this._disconnectHandlers.add(handler);
+    return () => { this._disconnectHandlers.delete(handler); };
+  }
+
   disconnect(): void {
+    // Remove subscriptions before clearing connectedDevice so that the
+    // disconnect listener does not fire for an intentional disconnect.
+    this._disconnectSubscription?.remove();
+    this._disconnectSubscription = null;
     this._removeReadListener();
     this._lineBuffer = '';
 
     if (this.connectedDevice) {
-      this.connectedDevice.disconnect().catch(() => {
-        // Ignore disconnect errors.
-      });
+      this.connectedDevice.disconnect().catch(() => { /* ignore */ });
       this.connectedDevice = null;
     }
   }
 }
 
-// Export a singleton instance.
 export const bluetoothManager = new BluetoothManager();
